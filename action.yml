@@ -1,0 +1,388 @@
+---
+name: Build and Inspect a Python Package
+description: Builds the current package using standard PyPA tooling, keeps it as artifacts, then performs checks on it.
+author: step-security
+branding:
+  icon: package
+  color: purple
+
+inputs:
+  path:
+    description: Where to look for the Python package to inspect.
+    required: false
+    default: .
+  skip-wheel:
+    description: Only build the source distribution.
+    required: false
+    default: 'false'
+  skip-sdist:
+    description: Only build the wheel.
+    required: false
+    default: 'false'
+  upload-name-suffix:
+    description: Suffix to append to the artifact names.
+    required: false
+    default: ""
+  attest-build-provenance-github:
+    description: "Attest provenance using GitHub's own action. Requires 'attestations: write' and 'id-token: write' permissions."
+    required: false
+    default: 'false'
+  python-version:
+    description: 'Python version to use for building the package.'
+    required: false
+    default: '3.14'
+  include-free-threaded:
+    description: >
+      When set to "true", free-threaded Python siblings (for example, 3.14t)
+      are included in the version outputs for Python 3.14 and later, inserted
+      inline after each matching version.
+    required: false
+    default: 'false'
+outputs:
+  artifact-name:
+    description: The name of the uploaded artifact.
+    value: ${{ steps.artifact.outputs.name }}
+  dist:
+    description: The location of the built packages.
+    value: ${{ steps.dist-location-setter.outputs.dist }}
+  supported_python_classifiers_json_array:
+    description: >
+      A JSON array that contains all classifier-declared supported Python
+      versions. When loaded using the 'fromJson' function, this can be assigned
+      to a matrix strategy key (for example, `python-version`).
+
+    value: ${{ steps.metadata-setter.outputs.supported_python_classifiers_json_array }}
+  supported_python_classifiers_json_job_matrix_value:
+    description: >
+      Same as 'supported_python_classifiers_json_array', except it's already a
+      JSON mapping from "python-version" to a list of all classifier-declared
+      supported Python versions. In other words, you can assign it directly to
+      the 'strategy.matrix' key.
+    value: ${{ steps.metadata-setter.outputs.supported_python_classifiers_json_job_matrix_value }}
+  package_name:
+    description: The name of the package.
+    value: ${{ steps.metadata-setter.outputs.package_name }}
+  package_version:
+    description: The version of the package as declared in the metadata.
+    value: ${{ steps.metadata-setter.outputs.package_version }}
+
+runs:
+  using: composite
+
+  steps:
+    - name: Subscription check
+      env:
+        REPO_PRIVATE: ${{ github.event.repository.private }}
+      run: |
+        # validate subscription status
+        UPSTREAM="hynek/build-and-inspect-python-package"
+        ACTION_REPO="${GITHUB_ACTION_REPOSITORY:-}"
+        DOCS_URL="https://docs.stepsecurity.io/actions/stepsecurity-maintained-actions"
+
+        echo ""
+        echo -e "\033[1;36mStepSecurity Maintained Action\033[0m"
+        echo "Secure drop-in replacement for $UPSTREAM"
+        if [ "$REPO_PRIVATE" = "false" ]; then
+          echo -e "\033[32m✓ Free for public repositories\033[0m"
+        fi
+        echo -e "\033[36mLearn more:\033[0m $DOCS_URL"
+        echo ""
+
+        if [ "$REPO_PRIVATE" != "false" ]; then
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+
+          if [ "$SERVER_URL" != "https://github.com" ]; then
+            BODY=$(printf '{"action":"%s","ghes_server":"%s"}' "$ACTION_REPO" "$SERVER_URL")
+          else
+            BODY=$(printf '{"action":"%s"}' "$ACTION_REPO")
+          fi
+
+          API_URL="https://agent.api.stepsecurity.io/v1/github/$GITHUB_REPOSITORY/actions/maintained-actions-subscription"
+
+          RESPONSE=$(curl --max-time 3 -s -w "%{http_code}" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -d "$BODY" \
+            "$API_URL" -o /dev/null) && CURL_EXIT_CODE=0 || CURL_EXIT_CODE=$?
+
+          if [ $CURL_EXIT_CODE -ne 0 ]; then
+            echo "Timeout or API not reachable. Continuing to next step."
+          elif [ "$RESPONSE" = "403" ]; then
+            echo -e "::error::\033[1;31mThis action requires a StepSecurity subscription for private repositories.\033[0m"
+            echo -e "::error::\033[31mLearn how to enable a subscription: $DOCS_URL\033[0m"
+            exit 1
+          fi
+        fi
+      shell: bash
+
+    - uses: actions/setup-python@v7
+      id: python-baipp
+      with:
+        python-version: ${{ inputs.python-version }}
+        update-environment: false
+
+    - name: Install uv
+      run: >
+        curl
+        --location
+        --silent
+        --show-error
+        --fail
+        --proto '=https'
+        --tlsv1.2
+        https://astral.sh/uv/install.sh | bash
+      shell: bash
+
+    - name: Set uv cache and hash lock file
+      run: | # zizmor: ignore[github-env] -- sha256sum output of a file WE control is unlikely to allow code execution
+        echo "UV_CACHE_DIR=/tmp/baipp-uv_cache_dir" >>$GITHUB_ENV
+
+        echo "REQS_HASH=$(sha256sum ${GITHUB_ACTION_PATH}/requirements/tools.txt | cut -d' ' -f1)" >>$GITHUB_ENV
+      shell: bash
+
+    - name: Setup uv cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ env.UV_CACHE_DIR }}
+        key: baipp-${{ env.REQS_HASH }}
+
+    - name: Create venv for tools
+      run: |
+        unset UV_SYSTEM_PYTHON
+        unset UV_PYTHON
+        unset UV_EXCLUDE_NEWER
+
+        uv venv \
+          /tmp/baipp \
+          --python ${STEPS_PYTHON_BAIPP_OUTPUTS_PYTHON_PATH}
+      shell: bash
+      env:
+        STEPS_PYTHON_BAIPP_OUTPUTS_PYTHON_PATH: ${{ steps.python-baipp.outputs.python-path }}
+
+    - name: Install our tools
+      run: |
+        unset UV_SYSTEM_PYTHON
+        unset UV_PYTHON
+
+        uv pip sync \
+          --directory=$VIRTUAL_ENV \
+          ${GITHUB_ACTION_PATH}/requirements/tools.txt
+      shell: bash
+      env:
+        VIRTUAL_ENV: /tmp/baipp
+
+    - name: Artifact Name
+      id: artifact
+      run: echo "name=Packages${BAIPP_INPUTS_UPLOAD_NAME_SUFFIX}" >>${GITHUB_OUTPUT}
+      shell: bash
+      env:
+        BAIPP_INPUTS_UPLOAD_NAME_SUFFIX: ${{ inputs.upload-name-suffix }}
+
+    # Build SDist, then build wheel out of it if the user didn't forbid it.
+    # Set 'SOURCE_DATE_EPOCH' based on the last commit for build
+    # reproducibility.
+    - name: Build package
+      run: |
+        unset UV_SYSTEM_PYTHON
+        unset UV_PYTHON
+
+        if [[ "${BAIPP_INPUTS_SKIP_WHEEL}" == "true" && "${BAIPP_INPUTS_SKIP_SDIST}" == "true" ]]; then
+          echo "::error::skip-wheel and skip-sdist cannot both be 'true'." >&2
+          exit 1
+        fi
+
+        echo Setting SOURCE_DATE_EPOCH to $(git log -1 --pretty=%ct).
+        export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+
+        if [[ "${BAIPP_INPUTS_SKIP_WHEEL}" == "true" ]]; then
+          uv build --sdist --out-dir /tmp/baipp/dist
+        elif [[ "${BAIPP_INPUTS_SKIP_SDIST}" == "true" ]]; then
+          uv build --wheel --out-dir /tmp/baipp/dist
+        else
+          uv build --out-dir /tmp/baipp/dist
+        fi
+
+        # We don't need .gitignores and it litters the provenance output.
+        rm -f /tmp/baipp/dist/.gitignore
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        BAIPP_INPUTS_SKIP_WHEEL: ${{ inputs.skip-wheel }}
+        BAIPP_INPUTS_SKIP_SDIST: ${{ inputs.skip-sdist }}
+
+    - name: Optimize uv cache for CI
+      run: uv cache prune --ci
+      shell: bash
+
+    - name: Attest GitHub build provenance
+      if: ${{ inputs.attest-build-provenance-github == 'true' }}
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: "/tmp/baipp/dist/*"
+
+    - name: Set output
+      id: dist-location-setter
+      shell: bash
+      run: echo "dist=/tmp/baipp/dist" >>$GITHUB_OUTPUT
+
+    # Give user overview over what we've built.
+    - run: ls -l /tmp/baipp/dist
+      shell: bash
+      working-directory: ${{ inputs.path }}
+
+    - name: Upload built artifacts.
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.artifact.outputs.name }}
+        path: /tmp/baipp/dist/*
+
+    - name: Check wheel contents if one was built
+      run: |
+        if [[ "${BAIPP_INPUTS_SKIP_WHEEL}" != 'true' ]]; then
+          /tmp/baipp/bin/check-wheel-contents /tmp/baipp/dist/*.whl
+        fi
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        BAIPP_INPUTS_SKIP_WHEEL: ${{ inputs.skip-wheel }}
+
+    - name: Check PyPI README
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      run: >
+        /tmp/baipp/bin/python
+        -m twine check
+        --strict
+        /tmp/baipp/dist/*
+
+    - name: Extract built package
+      id: unpack
+      working-directory: ${{ inputs.path }}
+      shell: bash
+      run: |
+        cd /tmp/baipp/dist
+
+        if [[ "${BAIPP_INPUTS_SKIP_SDIST}" != 'true' ]]; then
+            mkdir -p out/sdist
+            tar xf *.tar.gz -C out/sdist
+        fi
+
+        if [[ "${BAIPP_INPUTS_SKIP_WHEEL}" != 'true' ]]; then
+            mkdir -p out/wheels
+            /tmp/baipp/bin/python -m wheel unpack --dest out/wheels *.whl
+        fi
+
+        # Canonical metadata file: prefer sdist's PKG-INFO, fall back to
+        # the wheel's METADATA (same Core Metadata format) when no sdist
+        # was built.
+        if [[ "${BAIPP_INPUTS_SKIP_SDIST}" != 'true' ]]; then
+            echo "metadata-file=$(ls /tmp/baipp/dist/out/sdist/*/PKG-INFO)" >>$GITHUB_OUTPUT
+        else
+            echo "metadata-file=$(ls /tmp/baipp/dist/out/wheels/*/*.dist-info/METADATA)" >>$GITHUB_OUTPUT
+        fi
+      env:
+        BAIPP_INPUTS_SKIP_WHEEL: ${{ inputs.skip-wheel }}
+        BAIPP_INPUTS_SKIP_SDIST: ${{ inputs.skip-sdist }}
+
+    - name: Extract packaging metadata
+      id: metadata-setter
+      shell: bash
+      working-directory: /tmp/baipp
+      env:
+        INCLUDE_FREE_THREADED: ${{ inputs.include-free-threaded }}
+        METADATA_FILE: ${{ steps.unpack.outputs.metadata-file }}
+      run: |
+          cat "$METADATA_FILE" | python -c '
+          import email.parser
+          import json, os, pathlib, re, sys
+
+          pkg_info = email.parser.Parser().parsestr(sys.stdin.read())
+
+          add_free_threaded = os.environ.get("INCLUDE_FREE_THREADED") == "true"
+
+          version_tokens = []
+          for classifier in pkg_info.get_all("Classifier", []):
+              if match := re.match(r"Programming Language :: Python :: (\d+\.\d+)$", classifier):
+                  version = match.group(1)
+                  version_tokens.append(version)
+                  if add_free_threaded:
+                      major, minor = int(version.split(".")[0]), int(version.split(".")[1])
+                      if (major, minor) >= (3, 14):
+                          version_tokens.append(f"{version}t")
+
+          package_name = pkg_info.get("Name")
+          if package_name is None:
+              raise RuntimeError("Package name is not set")
+
+          pathlib.Path("package_name.txt").write_text(package_name)
+
+          package_version = pkg_info.get("Version", "0.0.0")
+
+          print(f"package_name={package_name}")
+          print(f"package_version={package_version}")
+          print(f"supported_python_classifiers_json_array={json.dumps(version_tokens)}")
+          print(f"""supported_python_classifiers_json_job_matrix_value={json.dumps({"python-version": version_tokens})}""")
+          ' >> $GITHUB_OUTPUT
+
+          echo -e "\n### Contents of the <code>$(cat package_name.txt)</code> package" >> $GITHUB_STEP_SUMMARY
+          rm -f package_name.txt
+
+
+    - name: Show package contents hierarchically, including metadata.
+      working-directory: /tmp/baipp/dist/out
+      shell: bash
+      env:
+        METADATA_FILE: ${{ steps.unpack.outputs.metadata-file }}
+      run: |
+        if ! command -v tree &> /dev/null; then
+            sudo apt-get install tree
+        fi
+
+        if [ -d "sdist" ]; then
+            echo -e '\n<details><summary>SDist contents</summary>\n' >> $GITHUB_STEP_SUMMARY
+            (cd sdist && tree -Da --timefmt="%Y-%m-%dT%H:%M:%SZ" * | sed 's/^/    /' | tee -a $GITHUB_STEP_SUMMARY)
+            echo -e '\n</details>\n' >> $GITHUB_STEP_SUMMARY
+        fi
+
+        if [ -d "wheels" ]; then
+            echo -e '\n<details><summary>Wheel contents</summary>\n' >> $GITHUB_STEP_SUMMARY
+            (cd wheels && tree -a * | sed 's/^/    /' | tee -a $GITHUB_STEP_SUMMARY)
+            echo -e '\n</details>\n' >> $GITHUB_STEP_SUMMARY
+        fi
+
+        echo ----- Metadata Follows -----
+        echo -e '\n<details><summary>Metadata</summary>\n' >> $GITHUB_STEP_SUMMARY
+        cat "$METADATA_FILE" | sed 's/^/    /' | tee -a $GITHUB_STEP_SUMMARY
+        echo -e '\n</details>\n' >> $GITHUB_STEP_SUMMARY
+        echo ----- End of Metadata  -----
+
+    - name: Upload metadata
+      uses: actions/upload-artifact@v7
+      with:
+        name: Package Metadata${{ inputs.upload-name-suffix }}
+        path: ${{ steps.unpack.outputs.metadata-file }}
+
+    - name: Extract PyPI README
+      shell: bash
+      working-directory: /tmp/baipp/dist
+      env:
+        METADATA_FILE: ${{ steps.unpack.outputs.metadata-file }}
+      run: |
+        cat "$METADATA_FILE" | python -c '
+        import email.parser
+        import sys
+
+        em = email.parser.Parser().parsestr(sys.stdin.read())
+        suffix = {
+            "text/markdown": "md",
+            "text/x-rst": "rst",
+        }[em["Description-Content-Type"]]
+        with open(f"PyPI-README.{suffix}", "w") as f:
+            f.write(em.get_payload())
+        '
+
+    - name: Upload PyPI README
+      uses: actions/upload-artifact@v7
+      with:
+        name: PyPI README${{ inputs.upload-name-suffix }}
+        path: /tmp/baipp/dist/PyPI-README.*
