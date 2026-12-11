@@ -46,7 +46,7 @@ jobs:
   test-supported-pythons:
     name: Deduct supported Python versions from pyproject.toml
     needs: build-package
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest (26.04) has no Python 3.9 builds
     strategy:
       matrix:
         # Create matrix from the 'python-versions' output from the build-package
