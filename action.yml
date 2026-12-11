@@ -122,16 +122,10 @@ runs:
         update-environment: false
 
     - name: Install uv
-      run: >
-        curl
-        --location
-        --silent
-        --show-error
-        --fail
-        --proto '=https'
-        --tlsv1.2
-        https://astral.sh/uv/install.sh | bash
-      shell: bash
+      uses: step-security/setup-uv@b49aac5576b90039e3e427495dda1a21aba6aaec # v10.3.3
+      with:
+        version: latest
+        enable-cache: false
 
     - name: Set uv cache and hash lock file
       run: | # zizmor: ignore[github-env] -- sha256sum output of a file WE control is unlikely to allow code execution
